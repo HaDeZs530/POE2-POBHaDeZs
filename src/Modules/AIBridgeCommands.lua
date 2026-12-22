@@ -34,7 +34,8 @@ local summaryKeys = {
 	"Armour", "Evasion", "TotalEHP",
 	"FireResist", "ColdResist", "LightningResist", "ChaosResist",
 	"FireResistOverCap", "ColdResistOverCap", "LightningResistOverCap", "ChaosResistOverCap",
-	"Str", "Dex", "Int",
+	"Str", "Dex", "Int", "ReqStr", "ReqDex", "ReqInt",
+	"EffectiveLootRarityMod",
 	"TotalDPS", "TotalDotDPS", "CombinedDPS", "FullDPS", "AverageDamage", "Speed", "CritChance",
 }
 local minionSummaryKeys = { "Life", "EnergyShield", "TotalDPS", "TotalDotDPS", "CombinedDPS", "AverageDamage", "Speed", "CritChance" }
