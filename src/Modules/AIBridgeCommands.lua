@@ -617,7 +617,11 @@ commands.status = {
 		for label in pairs(bridge.previews) do
 			t_insert(previews, label)
 		end
-		return { bridgeVersion = 1, previews = previews }
+		local overrides = { }
+		for id, cost in pairs(bridge.spectreCostOverrides or { }) do
+			t_insert(overrides, { id = id, name = data.spectres[id] and data.spectres[id].name, cost = cost, pobCost = bridge.spectreCostOriginals[id] })
+		end
+		return { bridgeVersion = 1, previews = previews, spectreCostOverrides = overrides }
 	end,
 }
 
@@ -712,6 +716,64 @@ commands.find_gem = {
 			t_remove(out)
 		end
 		return { gems = out, truncated = truncated }
+	end,
+}
+
+-- Spectre Spirit costs observed in game that differ from PoB's bundled monster data (for example after a game patch
+-- that PoB's data export has not caught up with). Kept in the bridge folder, applied in memory only, and reported
+-- by status so an override is never silent. The bundled data file itself is not modified.
+local dkjson = require "dkjson"
+local function overridesPath()
+	return bridge.dir and (bridge.dir .. "spectre-cost-overrides.json")
+end
+local function applySpectreCostOverrides()
+	bridge.spectreCostOverrides = bridge.spectreCostOverrides or { }
+	bridge.spectreCostOriginals = bridge.spectreCostOriginals or { }
+	local path = overridesPath()
+	local file = path and io.open(path, "rb")
+	if file then
+		local saved = dkjson.decode(file:read("*a"))
+		file:close()
+		if type(saved) == "table" then
+			for id, cost in pairs(saved) do
+				if type(cost) == "number" then
+					bridge.spectreCostOverrides[id] = cost
+				end
+			end
+		end
+	end
+	for id, cost in pairs(bridge.spectreCostOverrides) do
+		local monster = data.spectres[id]
+		if monster then
+			bridge.spectreCostOriginals[id] = bridge.spectreCostOriginals[id] or monster.spectreReservation
+			monster.spectreReservation = cost
+		end
+	end
+end
+applySpectreCostOverrides()
+
+commands.set_spectre_cost = {
+	run = function(b, args)
+		local id, monster, err = findMonster(b, args.minion)
+		if not id then return err end
+		bridge.spectreCostOriginals = bridge.spectreCostOriginals or { }
+		bridge.spectreCostOriginals[id] = bridge.spectreCostOriginals[id] or monster.spectreReservation
+		local cost = args.cost ~= nil and tonumber(args.cost) or nil
+		if args.cost ~= nil and (not cost or cost <= 0) then return fail("cost must be a positive number, or omitted to restore PoB's own value") end
+		bridge.spectreCostOverrides[id] = cost
+		monster.spectreReservation = cost or bridge.spectreCostOriginals[id]
+		local path = overridesPath()
+		if path then
+			local file = io.open(path, "wb")
+			if file then
+				file:write(dkjson.encode(bridge.spectreCostOverrides, { indent = true }))
+				file:close()
+			end
+		end
+		b.buildFlag = true
+		return { id = id, name = monster.name, pobCost = bridge.spectreCostOriginals[id], costInUse = monster.spectreReservation }, function(build, info)
+			return { applied = info, stats = summarize(build) }
+		end
 	end,
 }
 

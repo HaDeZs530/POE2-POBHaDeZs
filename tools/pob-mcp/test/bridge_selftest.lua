@@ -80,6 +80,11 @@ local spectreGem = build.skillsTab.socketGroupList[2].gemList[1]
 check("choose the spectre's monster by name", wasp.ok and spectreGem.skillMinion == found.result.minions[1].id and spectreGem.nameSpec == "Spectre: Swarming Wasp" and isValueInArray(build.spectreList, spectreGem.skillMinion))
 local harvester = call("set_gem", { group = 2, gem = 1, minion = "Plague Harvester" })
 check("a different monster costs different Spirit", harvester.ok and harvester.result.stats.SpiritReserved ~= wasp.result.stats.SpiritReserved, tostring(wasp.ok and wasp.result.stats.SpiritReserved) .. " vs " .. tostring(harvester.ok and harvester.result.stats.SpiritReserved))
+local before = call("set_gem", { group = 2, gem = 1, minion = "Swarming Wasp" }).result.stats.SpiritReserved
+local cheaper = call("set_spectre_cost", { minion = "Swarming Wasp", cost = 10 })
+check("spectre cost override changes reservation and is reported", cheaper.ok and cheaper.result.stats.SpiritReserved < before and #call("status").result.spectreCostOverrides == 1)
+local restored = call("set_spectre_cost", { minion = "Swarming Wasp" })
+check("spectre cost override can be removed", restored.ok and restored.result.stats.SpiritReserved == before and #call("status").result.spectreCostOverrides == 0)
 check("unknown monster is refused", call("set_gem", { group = 2, gem = 1, minion = "Not A Monster" }).ok == false)
 call("set_main_skill", { group = 2 })
 local mods = call("list_mods", { actor = "minion", names = { "Damage", "Speed" } })
