@@ -166,6 +166,18 @@ function bridge:Handle(request)
 		writeFileAtomic(self.dir .. "response-" .. safeId .. ".json", dkjson.encode(response))
 		return response
 	end
+	if request.command == "reload_commands" then
+		-- Development aid: re-reads this fork's own command file from disk so new commands work without restarting PoB.
+		-- It loads only Modules/AIBridgeCommands.lua; a request cannot name any other file or pass code.
+		local ok, loaded = pcall(LoadModule, "Modules/AIBridgeCommands", bridge)
+		if not ok or type(loaded) ~= "table" then
+			return self:Respond(errorResponse(id, "reload_failed", tostring(loaded)))
+		end
+		commands = loaded
+		local count = 0
+		for _ in pairs(commands) do count = count + 1 end
+		return self:Respond({ id = id, ok = true, result = { commands = count } })
+	end
 	local command = commands[request.command]
 	if not command then
 		return self:Respond(errorResponse(id, "unknown_command", "Unknown command '" .. tostring(request.command) .. "'"))

@@ -260,6 +260,29 @@ local function describeConfigOption(b, varData)
 	return out
 end
 
+-- Finds a spectre/companion monster by id or by name. Several monsters can share a name (variants with different
+-- Spirit costs); `reservation` picks between them, otherwise the lowest id wins so the choice is stable.
+local function findMonster(b, ref, reservation)
+	if type(ref) ~= "string" or ref == "" then
+		return nil, nil, fail("minion must be a monster id or name")
+	end
+	local spectres = b.data.spectres
+	if spectres[ref] then
+		return ref, spectres[ref]
+	end
+	local matches = { }
+	for id, monster in pairs(spectres) do
+		if monster.name and monster.name:lower() == ref:lower() and (not reservation or monster.spectreReservation == reservation) then
+			t_insert(matches, id)
+		end
+	end
+	if not matches[1] then
+		return nil, nil, fail("PoB has no spectre or companion monster called '" .. ref .. "'; use find_minion to search")
+	end
+	table.sort(matches)
+	return matches[1], spectres[matches[1]]
+end
+
 --
 -- Edits
 --
@@ -281,9 +304,28 @@ function edits.set_gem(b, args)
 	for _, field in ipairs({ "count", "level", "quality" }) do
 		if args[field] ~= nil then
 			local val = tonumber(args[field])
-			if not val or val < 0 or (field ~= "quality" and val < 1) then return fail(field .. " must be a positive number") end
+			if not val or val < 0 or (field ~= "quality" and field ~= "count" and val < 1) then return fail(field .. " must be a positive number") end
 			gem[field] = val
 		end
+	end
+	if args.minion ~= nil then
+		-- Which monster a Spectre or Companion gem summons. The monster is added to the build's library if needed,
+		-- the same as choosing it in the Spectre Library and then in the gem's minion dropdown.
+		local isSpectre = gem.nameSpec and gem.nameSpec:match("^Spectre:")
+		local isCompanion = gem.nameSpec and gem.nameSpec:match("^Companion:")
+		if not isSpectre and not isCompanion then
+			return fail("minion can only be set on a Spectre or Companion gem")
+		end
+		local id, monster, monsterErr = findMonster(b, args.minion, tonumber(args.reservation))
+		if not id then return monsterErr end
+		local library = isSpectre and b.spectreList or b.beastList
+		if not isValueInArray(library, id) then
+			t_insert(library, id)
+		end
+		gem.skillMinion = id
+		gem.skillMinionCalcs = id
+		gem.nameSpec = (isSpectre and "Spectre: " or "Companion: ") .. monster.name
+		b.modFlag = true
 	end
 	skillsChanged(b, group)
 	return { group = groupIndex, gem = describeGem(gem, gemIndex) }
@@ -302,6 +344,15 @@ function edits.add_gem(b, args)
 		new = args.level == nil, -- lets PoB pick the gem's natural level, as it does for a gem typed into a new slot
 		corruptLevel = 0, corrupted = false,
 	}
+	-- Spectre and Companion gems are one gem each whose name is filled in with the monster; pick the monster with set_gem
+	local lowerName = args.name:lower()
+	if lowerName:match("^spectre") then
+		gem.gemId = "Metadata/Items/Gems/SkillGemSummonSpectre"
+		gem.nameSpec = "Spectre: {0}"
+	elseif lowerName:match("^companion") then
+		gem.gemId = "Metadata/Items/Gems/SkillGemSummonBeast"
+		gem.nameSpec = "Companion: {0}"
+	end
 	t_insert(group.gemList, gem)
 	b.skillsTab:ProcessSocketGroup(group)
 	if gem.errMsg or not gem.gemData then
@@ -661,6 +712,72 @@ commands.find_gem = {
 			t_remove(out)
 		end
 		return { gems = out, truncated = truncated }
+	end,
+}
+
+-- Search the monsters that can be raised as a Spectre or tamed as a Companion
+commands.find_minion = {
+	run = function(b, args)
+		local needle = type(args.match) == "string" and args.match:lower() or ""
+		local out = { }
+		for id, monster in pairs(b.data.spectres) do
+			if monster.name and monster.name:lower():find(needle, 1, true) then
+				t_insert(out, { id = id, name = monster.name, spectreReservation = monster.spectreReservation, companionReservation = monster.companionReservation, inLibrary = isValueInArray(b.spectreList, id) and true or false })
+			end
+		end
+		table.sort(out, function(a, b) return a.name == b.name and a.id < b.id or a.name < b.name end)
+		local truncated = #out > 60
+		while #out > 60 do
+			t_remove(out)
+		end
+		return { minions = out, truncated = truncated }
+	end,
+}
+
+local function describeModTags(mod)
+	local tags = { }
+	for _, tag in ipairs(mod) do
+		local text = tostring(tag.type)
+		for _, key in ipairs({ "var", "stat", "skillName", "skillType", "slotName", "actor" }) do
+			if tag[key] ~= nil then
+				text = text .. " " .. key .. "=" .. tostring(tag[key])
+			end
+		end
+		if tag.neg then
+			text = "not " .. text
+		end
+		t_insert(tags, text)
+	end
+	return tags
+end
+
+-- Lists the individual modifiers PoB is applying to the selected skill, with where each one comes from.
+-- names = { "Damage", "PhysicalDamage", "Speed", ... }; type = "INC", "MORE", "BASE", ... (omit for all types);
+-- actor = "player" or "minion".
+commands.list_mods = {
+	run = function(b, args)
+		local env = b.calcsTab.mainEnv
+		local actor = args.actor == "minion" and env.minion or env.player
+		if not actor then return fail("The selected skill has no minion") end
+		if type(args.names) ~= "table" or not args.names[1] then return fail("names must be a list of modifier names, e.g. [\"Damage\", \"Speed\"]") end
+		local skill = actor.mainSkill
+		local store = skill and skill.skillModList or actor.modDB
+		local cfg = skill and skill.skillCfg or nil
+		local out = { }
+		for _, name in ipairs(args.names) do
+			for _, entry in ipairs(store:Tabulate(type(args.type) == "string" and args.type or nil, cfg, tostring(name))) do
+				local mod = entry.mod
+				t_insert(out, {
+					name = mod.name,
+					type = mod.type,
+					value = type(entry.value) == "number" and entry.value or tostring(entry.value),
+					source = mod.source and stripColours(mod.source) or nil,
+					conditions = describeModTags(mod),
+				})
+				if #out >= 300 then break end
+			end
+		end
+		return { skill = skill and skill.activeEffect and skill.activeEffect.grantedEffect.name or nil, mods = out, truncated = #out >= 300 }
 	end,
 }
 
