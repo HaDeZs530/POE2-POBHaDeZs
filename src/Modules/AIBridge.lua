@@ -98,7 +98,31 @@ function bridge:Init()
 		APP_NAME = APP_NAME .. " [AI bridge on]"
 		SetWindowTitle(APP_NAME)
 	end
+	-- The engine only runs frames while the window is focused, the cursor is over it, a subscript is running,
+	-- or a coroutine is suspended. Holding one suspended coroutine keeps the bridge answering in the background.
+	self.keepAwake = coroutine.create(function()
+		while true do
+			coroutine.yield()
+		end
+	end)
+	coroutine.resume(self.keepAwake)
+	-- With the coroutine held the engine no longer idles between frames, so idle the bridge's own way (see OnFrame)
+	local ok, ffi = pcall(require, "ffi")
+	if ok and ffi.os == "Windows" then
+		pcall(ffi.cdef, "void Sleep(uint32_t dwMilliseconds);")
+		local sleepOk, sleep = pcall(function() return ffi.C.Sleep end)
+		if sleepOk then
+			self.sleep = sleep
+		end
+	end
 	ConPrintf("AI bridge enabled, watching %s", self.requestPath)
+end
+
+-- True when the mouse is outside the window, i.e. the user is not working in PoB with the mouse right now
+local function cursorOutsideWindow()
+	local x, y = GetCursorPos()
+	local width, height = GetScreenSize()
+	return x < 0 or y < 0 or x >= width or y >= height
 end
 
 local function errorResponse(id, code, message)
@@ -212,6 +236,10 @@ function bridge:OnFrame()
 	end
 	-- Kept on every frame so the Options popup cannot switch dev auto-save back on while the bridge is running
 	main.disableDevAutoSave = true
+	if self.sleep and not self.pending and cursorOutsideWindow() then
+		-- Background idle: about 30 checks a second instead of redrawing at the full frame rate
+		self.sleep(30)
+	end
 	if self.pending then
 		self:FinishPending()
 		return
