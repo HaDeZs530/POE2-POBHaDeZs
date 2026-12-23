@@ -1,6 +1,7 @@
 -- Stands in for the PoB window in the companion tests: the real PoB engine with the real AI bridge, on a synthetic build.
 -- Run from src: luajit ../tools/pob-companion/test/headless_pob.lua <scratch folder/>
--- Creating <scratch>edit changes the build once (as the user would); <scratch>stop ends the process.
+-- <scratch>ready holds the build as it was before any reading. Creating <scratch>edit saves the build to <scratch>read,
+-- to show that readings did not change it, then changes it once as the user would. Runs until it is killed.
 local scratch = assert(arg[1])
 package.path = "../runtime/lua/?.lua;../runtime/lua/?/init.lua;" .. package.path
 local realGetenv = os.getenv
@@ -36,21 +37,20 @@ local function exists(name)
 	if file then file:close() end
 	return file ~= nil
 end
-local file = assert(io.open(scratch .. "ready", "wb"))
-file:write(build:SaveDB("x"))
-file:close()
-local life = 100
-while not exists("stop") do
+local function save(name)
+	local file = assert(io.open(scratch .. name, "wb"))
+	file:write(build:SaveDB("x"))
+	file:close()
+end
+save("ready")
+while true do
 	if exists("edit") then
+		save("read")
 		os.remove(scratch .. "edit")
-		life = life + 10
-		build.configTab.input.customMods = "+" .. life .. " to maximum Life"
+		build.configTab.input.customMods = "+110 to maximum Life"
 		build.configTab:BuildModList()
 		build.buildFlag = true
 	end
 	runCallback("OnFrame")
 	ffi.C.usleep(10000)
 end
-file = assert(io.open(scratch .. "final", "wb"))
-file:write(build:SaveDB("x"))
-file:close()

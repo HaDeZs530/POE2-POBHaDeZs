@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Sends a few read-only numbers from the open Path of Building build to the Codex bridge.
-// It only makes outgoing HTTPS requests; nothing can connect to it. It reads the build through the existing
+// Answers Codex's questions about the open Path of Building build with a few read-only numbers.
+// It opens one outgoing connection to the bridge and waits; nothing can connect to it, and nothing about the
+// build is sent until Codex asks. It reads the build through the existing
 // MCP server (tools/pob-mcp/server.js) and can call only the three read tools listed in READ_TOOLS.
 "use strict";
 
@@ -16,9 +17,21 @@ const MCP_SERVER = path.join(REPO, "tools", "pob-mcp", "server.js");
 const POB_EXE = "Path{space}of{space}Building-PoE2.exe";
 const READ_TOOLS = Object.freeze(["status", "get_build", "get_stats"]);
 const STATS = Object.freeze(["Life", "EnergyShield", "Spirit", "SpiritUnreserved"]);
-const INTERVAL_MS = 15000;
-const START_GRACE_MS = 60000;
 const LOCK_STALE_MS = 60000;
+// Close codes from codex-bridge/src/hub.js
+const CLOSE_REPLACED = 4000;
+const CLOSE_EXPIRED = 4001;
+// How long Codex's question stays open at the bridge (READ_DEADLINE_MS in codex-bridge/src/hub.js)
+const QUESTION_MS = 9000;
+const TIMES = Object.freeze({
+	keepalive: 30000,
+	firstRetry: 1000,
+	longestRetry: 60000,
+	steady: 30000, // a connection that lasted this long was a good one, so the next retry is quick again
+	replacedWait: 5 * 60000,
+	pobCheck: 15000,
+	pobGrace: 60000,
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -28,7 +41,7 @@ class PobReader {
 		this.nextId = 1;
 		this.waiting = new Map();
 		this.child = spawn(process.execPath, [serverPath], {
-			env: { ...env, POB_AI_BRIDGE_TIMEOUT_MS: "8000" },
+			env: { ...env, POB_AI_BRIDGE_TIMEOUT_MS: "5000" },
 			stdio: ["pipe", "pipe", "ignore"],
 			windowsHide: true,
 		});
@@ -129,20 +142,58 @@ function toObservation(snapshot, { session, sequence, sha, salt }) {
 	};
 }
 
-async function send(credential, observation) {
-	const response = await fetch(`https://${credential.host}/v1/observations`, {
-		method: "POST",
+const accessHeaders = (credential) => ({ "CF-Access-Client-Id": credential.id, "CF-Access-Client-Secret": credential.secret });
+
+const openSocket = (credential) => new WebSocket(`wss://${credential.host}/v1/connect`, { headers: accessHeaders(credential) });
+
+// A failed WebSocket does not say why, so ask the health check whether this PC's token still works.
+async function isRefused(credential) {
+	const nonce = crypto.randomBytes(24).toString("hex");
+	const response = await fetch(`https://${credential.host}/v1/health?nonce=${nonce}`, {
 		redirect: "manual",
 		signal: AbortSignal.timeout(10000),
-		headers: {
-			"Content-Type": "application/json",
-			"CF-Access-Client-Id": credential.id,
-			"CF-Access-Client-Secret": credential.secret,
-		},
-		body: JSON.stringify(observation),
+		headers: accessHeaders(credential),
 	});
-	const text = await response.text();
-	return { status: response.status, device: response.status === 200 ? JSON.parse(text).device : null };
+	return response.status === 401 || response.status === 403;
+}
+
+// Holds one connection until it ends. Resolves to { opened, code }; code is null when the line went dead.
+function holdConnection(socket, { keepalive, onOpen, onQuestion, signal }) {
+	return new Promise((resolve) => {
+		let opened = false, answered = true, timer;
+		const finish = (code) => {
+			clearInterval(timer);
+			signal.removeEventListener("abort", stop);
+			resolve({ opened, code });
+			if (socket.readyState <= 1) socket.close();
+		};
+		const stop = () => finish(null);
+		signal.addEventListener("abort", stop);
+		// Until it opens, the same timer gives up on a connection attempt that hangs
+		timer = setInterval(() => {
+			if (!opened || !answered) return finish(null);
+			answered = false;
+			socket.send("ping");
+		}, keepalive);
+		socket.addEventListener("open", () => {
+			opened = true;
+			onOpen();
+		});
+		socket.addEventListener("error", () => finish(null));
+		socket.addEventListener("close", (event) => finish(event.code));
+		socket.addEventListener("message", ({ data }) => {
+			if (data === "pong") {
+				answered = true;
+				return;
+			}
+			const question = JSON.parse(data);
+			if (question.type === "read" && /^[0-9a-f]{32}$/.test(question.id)) {
+				onQuestion(question.id, (observation) => {
+					if (socket.readyState === 1) socket.send(JSON.stringify({ id: question.id, observation }));
+				});
+			}
+		});
+	});
 }
 
 // The commit this copy of PoB is running from, read straight from .git so Git itself need not be installed.
@@ -200,12 +251,10 @@ function takeLock(file = path.join(os.tmpdir(), `pob-codex-link-${crypto.createH
 	};
 }
 
-// Runs until PoB closes.
-async function run({ loadCredential, sha, createReader, pobRunning, log, interval = INTERVAL_MS, grace = START_GRACE_MS, post = send }) {
-	let credential = loadCredential();
-	const started = Date.now();
-	const newSession = () => crypto.randomBytes(16).toString("hex");
-	let session = newSession();
+// Runs until PoB closes or this PC is unlinked.
+async function run({ loadCredential, sha, createReader, pobRunning, log, open = openSocket, refused = isRefused, times = TIMES }) {
+	const session = crypto.randomBytes(16).toString("hex");
+	const ended = new AbortController();
 	let sequence = 0;
 	let reader = createReader();
 	let lastMessage;
@@ -213,47 +262,82 @@ async function run({ loadCredential, sha, createReader, pobRunning, log, interva
 		if (message !== lastMessage) log(message);
 		lastMessage = message;
 	};
-	try {
-		for (;;) {
-			const next = Date.now() + interval;
-			let snapshot = null;
-			try {
-				snapshot = await readCoherentSnapshot(reader);
-				if (!snapshot) say("Waiting for you to open a build in Path of Building.");
-			} catch (err) {
-				if (Date.now() - started > grace && !(await pobRunning())) {
-					say("Path of Building has closed. Goodbye.");
-					return;
-				}
-				say(err.message === "changing" ? "The build is changing; waiting for it to settle." : `Waiting for Path of Building (${err.message}).`);
-				if (reader.closed) reader = createReader();
-			}
-			if (snapshot) {
-				sequence++;
-				try {
-					const { status, device } = await post(credential, toObservation(snapshot, { session, sequence, sha, salt: credential.salt }));
-					if (status === 200) {
-						say(`Connected. Sharing read-only numbers with Codex as "${device}".`);
-					} else if (status === 409) {
-						session = newSession();
-						sequence = 0;
-						say("Starting a new session.");
-					} else if (status === 401 || status === 403) {
-						say('The bridge refused this PC\'s token. Run "Set up Codex link.bat" to replace it.');
-						credential = loadCredential(); // pick up a replacement without restarting
-						if (!credential) {
-							say("This PC has been unlinked. Goodbye.");
-							return;
-						}
-					} else {
-						say(`The bridge answered with error ${status}; trying again.`);
-					}
-				} catch (err) {
-					say("Cannot reach the bridge; trying again. Path of Building is not affected.");
-				}
-			}
-			await sleep(Math.max(0, next - Date.now()));
+	const pause = (ms) => new Promise((resolve) => {
+		const timer = setTimeout(done, ms);
+		function done() {
+			clearTimeout(timer);
+			ended.signal.removeEventListener("abort", done);
+			resolve();
 		}
+		ended.signal.addEventListener("abort", done);
+	});
+
+	async function answer(salt, askedAt, reply) {
+		if (Date.now() - askedAt > QUESTION_MS) return; // the bridge has stopped waiting
+		let snapshot = null;
+		try {
+			if (reader.closed) reader = createReader();
+			snapshot = await readCoherentSnapshot(reader);
+			log(snapshot ? "Codex asked. Sent the current numbers." : "Codex asked, but no build is open. Sent nothing.");
+		} catch (err) {
+			log(`Codex asked, but ${err.message === "changing" ? "the build was changing" : "Path of Building did not answer"}. Sent nothing.`);
+		}
+		reply(snapshot && toObservation(snapshot, { session, sequence: ++sequence, sha, salt }));
+	}
+
+	async function watchPob() {
+		await pause(times.pobGrace);
+		let missing = 0;
+		while (!ended.signal.aborted && missing < 2) {
+			missing = (await pobRunning()) ? 0 : missing + 1;
+			await pause(times.pobCheck);
+		}
+		if (!ended.signal.aborted) {
+			say("Path of Building has closed. Goodbye.");
+			ended.abort();
+		}
+	}
+
+	async function stayConnected() {
+		let retry = times.firstRetry;
+		let answers = Promise.resolve(); // one reading at a time
+		while (!ended.signal.aborted) {
+			const credential = loadCredential(); // each time, so a replaced token is picked up without restarting
+			if (!credential) {
+				say("This PC has been unlinked. Goodbye.");
+				ended.abort();
+				return;
+			}
+			const startedAt = Date.now();
+			const { opened, code } = await holdConnection(open(credential), {
+				keepalive: times.keepalive,
+				signal: ended.signal,
+				onOpen: () => say("Connected. Codex can now ask for the open build's numbers. Nothing is sent until it does."),
+				onQuestion(id, reply) {
+					const askedAt = Date.now();
+					answers = answers.then(() => answer(credential.salt, askedAt, reply));
+				},
+			});
+			if (ended.signal.aborted) return;
+			if (Date.now() - startedAt >= times.steady) retry = times.firstRetry;
+			if (code === CLOSE_REPLACED) {
+				say("Another PC or window is using this PC's token, so this one is standing by.");
+				await pause(times.replacedWait);
+				continue;
+			}
+			if (opened && code === CLOSE_EXPIRED) continue; // the hourly sign-in
+			let isTokenRefused = false;
+			if (!opened) isTokenRefused = await refused(credential).catch(() => false);
+			say(isTokenRefused
+				? 'The bridge refused this PC\'s token. Run "Set up Codex link.bat" to replace it.'
+				: "Not connected to the bridge; trying again. Path of Building is not affected.");
+			await pause(retry * (0.5 + Math.random() / 2)); // spread out, so both PCs do not retry together
+			retry = Math.min(retry * 2, times.longestRetry);
+		}
+	}
+
+	try {
+		await Promise.all([watchPob(), stayConnected()]);
 	} finally {
 		reader.close();
 	}
@@ -290,4 +374,4 @@ if (require.main === module) {
 	main().then(() => process.exit(0));
 }
 
-module.exports = { PobReader, READ_TOOLS, readSnapshot, readCoherentSnapshot, toObservation, readCommit, takeLock, run };
+module.exports = { PobReader, READ_TOOLS, TIMES, readSnapshot, readCoherentSnapshot, toObservation, readCommit, takeLock, run };

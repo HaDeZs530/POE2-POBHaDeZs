@@ -1,8 +1,11 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { currentObservations, readObservation, storeObservation } from "./observations.js";
+
+export { DeviceHub } from "./hub.js";
 
 const NONCE = /^[0-9a-f]{48}$/;
 const SETTINGS = ["ALLOWED_HOST", "TEAM_DOMAIN", "POLICY_AUD", "SERVICE_TOKEN_CLIENT_ID"];
+// Cloudflare does not check a token again once a connection is open, so each PC has to sign in again this often.
+const MAX_CONNECTION_MS = 60 * 60_000;
 
 let jwks;
 let jwksDomain;
@@ -28,7 +31,7 @@ function reply(status, body, headers = {}) {
 	});
 }
 
-// Who Access says is calling: { role: "reader" }, { role: "device", device }, or null.
+// Who Access says is calling: { role: "reader" }, { role: "device", device, clientId, expires }, or null.
 // Access puts the service token's Client ID in the signed token, so a caller cannot choose its own identity.
 async function identify(request, env) {
 	const token = request.headers.get("Cf-Access-Jwt-Assertion");
@@ -47,10 +50,14 @@ async function identify(request, env) {
 	const clientId = payload.common_name;
 	if (payload.type !== "app" || typeof clientId !== "string" || !clientId) return null;
 	if (clientId === env.SERVICE_TOKEN_CLIENT_ID) return { role: "reader" };
-	if (clientId === env.DEVICE_HOME_CLIENT_ID) return { role: "device", device: "home" };
-	if (clientId === env.DEVICE_SECOND_CLIENT_ID) return { role: "device", device: "second" };
-	return null;
+	const device = Object.entries(deviceClientIds(env)).find(([, id]) => id === clientId)?.[0];
+	return device ? { role: "device", device, clientId, expires: payload.exp * 1000 } : null;
 }
+
+const deviceClientIds = (env) => ({ home: env.DEVICE_HOME_CLIENT_ID, second: env.DEVICE_SECOND_CLIENT_ID });
+
+// One hub holds both PCs' connections.
+const hub = (env) => env.DEVICE_HUB.get(env.DEVICE_HUB.idFromName("hub"));
 
 // The nonce, or null unless it is the only query parameter and well formed.
 function readNonce(url) {
@@ -73,18 +80,23 @@ const ROUTES = {
 		async handle({ url, env }) {
 			const nonce = readNonce(url);
 			if (!nonce) return reply(400, { error: "invalid_nonce" });
-			return reply(200, { version: 1, nonce, devices: await currentObservations(env.DB, Date.now()) });
+			// The hub gets the current Client IDs each time, so removing one here cuts off its open connection too.
+			const response = await hub(env).fetch("https://hub/read", { method: "POST", body: JSON.stringify(deviceClientIds(env)) });
+			if (!response.ok) throw new Error("hub failed");
+			return reply(200, { version: 1, nonce, devices: await response.json() });
 		},
 	},
-	"/v1/observations": {
-		method: "POST",
+	"/v1/connect": {
+		method: "GET",
 		roles: ["device"],
 		async handle({ request, env, caller }) {
-			const observation = await readObservation(request);
-			if (!observation) return reply(400, { error: "invalid_observation" });
-			const stored = await storeObservation(env.DB, caller.device, observation, Date.now());
-			if (!stored) return reply(409, { error: "out_of_order" });
-			return reply(200, { version: 1, device: caller.device, sequence: observation.sequence });
+			if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+				return reply(426, { error: "upgrade_required" }, { Upgrade: "websocket" });
+			}
+			const expires = Math.min(caller.expires, Date.now() + MAX_CONNECTION_MS);
+			return hub(env).fetch("https://hub/connect", {
+				headers: { Upgrade: "websocket", "X-Connection": JSON.stringify({ device: caller.device, clientId: caller.clientId, expires }) },
+			});
 		},
 	},
 };

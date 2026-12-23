@@ -1,19 +1,18 @@
-// node --test tools/pob-companion/test/
-// The end-to-end test needs LuaJIT with lua-utf8; name the program in LUAJIT to run it.
+// node --test tools/pob-companion/test/companion.test.js
+// The end-to-end test through the bridge is in codex-bridge/test/devices.test.js.
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawn, execFileSync } = require("node:child_process");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { PobReader, READ_TOOLS, readSnapshot, readCoherentSnapshot, toObservation, readCommit, takeLock, run } = require("../companion.js");
+const { PobReader, READ_TOOLS, readSnapshot, readCoherentSnapshot, toObservation, readCommit, takeLock, TIMES, run } = require("../companion.js");
 
 const REPO = path.resolve(__dirname, "..", "..", "..");
 const scratchDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pob-companion-"));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const credential = { host: "bridge.example.com", id: "synthetic.access", secret: "synthetic", salt: "salt" };
+const credential = { host: "bridge.invalid", id: "synthetic.access", secret: "synthetic", salt: "salt" };
 
 // A reader whose build can change between calls
 function fakeReader(revisions, { level = 88, buildOpen = true, statOffset = 0 } = {}) {
@@ -64,32 +63,138 @@ test("a build that changes between reads is read again, never mixed", async () =
 
 test("no open build sends nothing", async () => assert.equal(await readSnapshot(fakeReader([1], { buildOpen: false })), null));
 
-test("the run loop numbers messages, restarts a refused session and stops with PoB", async () => {
-	const sent = [], logs = [];
-	const statuses = [200, 409, 200, 401, 200];
-	const reader = fakeReader([1]);
-	const original = reader.call;
-	reader.call = (tool) => (sent.length >= statuses.length ? Promise.reject(new Error("gone")) : original(tool));
-	let loads = 0;
-	await run({
-		loadCredential: () => (loads++, credential), sha: "c".repeat(40), createReader: () => reader, pobRunning: async () => false,
-		log: (m) => logs.push(m), interval: 5, grace: 0,
-		post: async (_, message) => (sent.push(message), { status: statuses[sent.length - 1], device: "home" }),
+// A connection to a bridge that the test plays itself
+class FakeSocket extends EventTarget {
+	readyState = 0;
+	sent = [];
+	accept() {
+		this.readyState = 1;
+		this.dispatchEvent(new Event("open"));
+	}
+	send(data) {
+		this.sent.push(data);
+		if (data === "ping" && !this.dead) this.receive("pong");
+	}
+	receive(data) {
+		this.dispatchEvent(Object.assign(new Event("message"), { data }));
+	}
+	ask(digit) {
+		this.receive(JSON.stringify({ type: "read", id: digit.repeat(32) }));
+	}
+	close(code = 1000) {
+		if (this.readyState === 3) return;
+		this.readyState = 3;
+		this.dispatchEvent(Object.assign(new Event("close"), { code }));
+	}
+	fail() {
+		this.readyState = 3;
+		this.dispatchEvent(new Event("error"));
+	}
+	get answers() {
+		return this.sent.filter((data) => data !== "ping").map((data) => JSON.parse(data));
+	}
+}
+
+function start(options = {}) {
+	const link = { sockets: [], logs: [], linked: true, pobOpen: true };
+	link.done = run({
+		loadCredential: () => (link.linked ? credential : null), sha: "c".repeat(40), createReader: () => options.reader ?? fakeReader([1]),
+		pobRunning: async () => link.pobOpen, log: (message) => link.logs.push(message), refused: async () => !!options.refused,
+		open: () => (link.sockets.push(new FakeSocket()), link.sockets.at(-1)),
+		times: { ...TIMES, keepalive: 40, firstRetry: 10, longestRetry: 40, replacedWait: 200, pobGrace: 0, pobCheck: 10, ...options.times },
 	});
-	assert.deepEqual(sent.map((m) => m.sequence), [1, 2, 1, 2, 3]);
-	assert.equal(new Set(sent.map((m) => m.session)).size, 2);
-	assert.equal(loads, 2);
-	assert.match(logs.at(-1), /closed/);
-	assert.doesNotMatch(logs.join("\n"), /Secret|Users|synthetic/);
+	link.until = async (check) => {
+		for (let i = 0; !check(link); i++) {
+			assert.ok(i < 400, `waited too long: ${check}`);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+	};
+	link.stop = () => ((link.pobOpen = false), link.done);
+	return link;
+}
+
+test("nothing about the build is sent until Codex asks, and each question gets one numbered answer", async () => {
+	const link = start();
+	const [socket] = link.sockets;
+	socket.accept();
+	await link.until(() => socket.sent.length >= 2);
+	assert.deepEqual([...new Set(socket.sent)], ["ping"]);
+	socket.ask("a");
+	socket.ask("b");
+	await link.until(() => socket.answers.length === 2);
+	assert.deepEqual(socket.answers.map((a) => [a.id[0], a.observation.sequence, a.observation.Life]), [["a", 1, 2571], ["b", 2, 2571]]);
+	assert.equal(socket.answers[0].observation.session, socket.answers[1].observation.session);
+	await link.stop();
+	assert.match(link.logs.at(-1), /closed/);
+	assert.doesNotMatch(link.logs.join("\n"), /Secret|Users|synthetic|2571/);
 });
 
-test("a lost connection does not stop the companion", async () => {
-	let attempts = 0;
-	const reader = fakeReader([1]);
-	const original = reader.call;
-	reader.call = (tool) => (attempts >= 3 ? Promise.reject(new Error("gone")) : original(tool));
-	await run({ loadCredential: () => credential, sha: "c".repeat(40), createReader: () => reader, pobRunning: async () => false, log() {}, interval: 1, grace: 0, post: async () => { attempts++; throw new Error("offline"); } });
-	assert.equal(attempts, 3);
+test("anything other than a well-formed question is ignored", async () => {
+	const link = start();
+	const [socket] = link.sockets;
+	socket.accept();
+	for (const message of [{ type: "set_level", id: "a".repeat(32) }, { type: "read", id: "short" }, { type: "read" }]) socket.receive(JSON.stringify(message));
+	socket.ask("c");
+	await link.until(() => socket.answers.length === 1);
+	assert.equal(socket.answers[0].id, "c".repeat(32));
+	await link.stop();
+});
+
+test("no open build, or a build that keeps changing, is answered with nothing", async () => {
+	for (const reader of [fakeReader([1], { buildOpen: false }), fakeReader([1], { statOffset: 1 })]) {
+		const link = start({ reader });
+		link.sockets[0].accept();
+		link.sockets[0].ask("a");
+		await link.until(() => link.sockets[0].answers.length === 1);
+		assert.equal(link.sockets[0].answers[0].observation, null);
+		await link.stop();
+	}
+});
+
+test("a line that goes dead without closing is noticed and replaced", async () => {
+	const link = start();
+	link.sockets[0].dead = true;
+	link.sockets[0].accept();
+	await link.until(() => link.sockets.length === 2);
+	assert.equal(link.sockets[0].readyState, 3);
+	await link.stop();
+});
+
+test("failed connections are retried with growing gaps", async () => {
+	const link = start({ times: { firstRetry: 20, longestRetry: 1000, keepalive: 1000 } });
+	const at = [];
+	while (at.length < 5) {
+		await link.until(() => link.sockets.length > at.length);
+		at.push(Date.now());
+		link.sockets.at(-1).fail();
+	}
+	assert.ok(at[4] - at[3] >= 80 && at[4] - at[3] > at[1] - at[0], at.join());
+	assert.match(link.logs.at(-1), /trying again/);
+	await link.stop();
+});
+
+test("the hourly sign-in reconnects at once; a refused or removed token is explained", async () => {
+	const link = start({ refused: true, times: { firstRetry: 100, longestRetry: 100 } });
+	link.sockets[0].accept();
+	const closedAt = Date.now();
+	link.sockets[0].close(4001);
+	await link.until(() => link.sockets.length === 2);
+	assert.ok(Date.now() - closedAt < 50);
+	link.sockets[1].fail();
+	await link.until(() => /refused this PC's token/.test(link.logs.at(-1)));
+	link.linked = false;
+	await link.done;
+	assert.match(link.logs.at(-1), /unlinked/);
+});
+
+test("a second PC on the same token does not start a tug of war", async () => {
+	const link = start();
+	link.sockets[0].accept();
+	link.sockets[0].close(4000);
+	await new Promise((resolve) => setTimeout(resolve, 100));
+	assert.equal(link.sockets.length, 1);
+	await link.until(() => link.sockets.length === 2);
+	await link.stop();
 });
 
 test("the commit is read without Git, loose or packed", () => {
@@ -132,42 +237,4 @@ test("two MCP servers never lose each other's requests", async () => {
 	readers.forEach((reader) => reader.close());
 	assert.equal(answered, 120);
 	assert.deepEqual(fs.readdirSync(dir), []);
-});
-
-test("end to end with the real PoB engine", { skip: !process.env.LUAJIT, timeout: 60000 }, async () => {
-	const dir = scratchDir() + "/";
-	const pob = spawn(process.env.LUAJIT, ["../tools/pob-companion/test/headless_pob.lua", dir], { cwd: path.join(REPO, "src"), stdio: ["ignore", "ignore", "inherit"] });
-	const exited = new Promise((resolve) => pob.on("exit", resolve));
-	try {
-		while (!fs.existsSync(dir + "ready")) {
-			assert.equal(pob.exitCode, null, "PoB engine stopped");
-			await sleep(100);
-		}
-		const sent = [];
-		await run({
-			loadCredential: () => credential, sha: readCommit(), log() {}, interval: 200, grace: 0, pobRunning: async () => false,
-			createReader: () => new PobReader(undefined, { ...process.env, POB_AI_BRIDGE_DIR: dir }),
-			post: async (_, message) => {
-				sent.push(message);
-				if (sent.length === 3) fs.writeFileSync(dir + "edit", "");
-				if (sent.length === 8) {
-					fs.writeFileSync(dir + "stop", "");
-					await exited;
-				}
-				return { status: 200, device: "home" };
-			},
-		});
-		const first = sent[0], last = sent.at(-1);
-		assert.equal(first.Spirit, 200);
-		assert.ok(first.Life > 100 && Number.isFinite(first.EnergyShield) && Number.isFinite(first.SpiritUnreserved));
-		assert.equal(first.overrides.length, 1);
-		assert.equal(first.overrides[0].cost, 10);
-		assert.ok(last.revision > first.revision, "an edit in PoB raises the revision");
-		assert.ok(last.Life > first.Life, "and the new number goes with it");
-		assert.equal(last.buildId, first.buildId);
-		assert.doesNotMatch(JSON.stringify(sent), /Synthetic|Users|Builds/);
-		if (process.env.SHOW) console.log(JSON.stringify(last, null, 1));
-	} finally {
-		pob.kill();
-	}
 });

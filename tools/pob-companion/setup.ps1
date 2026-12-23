@@ -20,11 +20,11 @@ function Find-Node {
 	return $null
 }
 
-# Sends an empty message on purpose. The bridge checks who is calling before it looks at the message, so
-# "400 bad message" proves the token belongs to a PC, and nothing is stored.
+# Asks for the PC connection as a plain web page on purpose. The bridge checks who is calling first, so its
+# answer "426 upgrade required" proves the token belongs to a PC.
 function Test-Link([string]$HostName, [string]$Id, [string]$Secret) {
 	try {
-		$response = Invoke-WebRequest -Uri "https://$HostName/v1/observations" -Method Post -Body "{}" -ContentType "application/json" `
+		$response = Invoke-WebRequest -Uri "https://$HostName/v1/connect" `
 			-Headers @{ "CF-Access-Client-Id" = $Id; "CF-Access-Client-Secret" = $Secret } -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 20
 		return [int]$response.StatusCode
 	} catch {
@@ -36,7 +36,7 @@ function Test-Link([string]$HostName, [string]$Id, [string]$Secret) {
 function Install-Link {
 	Write-Host ""
 	Write-Host "Link this PC to Codex" -ForegroundColor Cyan
-	Write-Host "Codex will be able to see a few numbers from the build you have open. It cannot change anything."
+	Write-Host "Codex will be able to ask for a few numbers from the build you have open. It cannot change anything."
 	Write-Host ""
 
 	$node = Find-Node
@@ -48,7 +48,7 @@ function Install-Link {
 		if (-not $node) { return "Node.js did not install. Get it from https://nodejs.org, then run this again." }
 	}
 	$major = [int]((& $node --version) -replace '^v(\d+)\..*$', '$1')
-	if ($major -lt 18) { return "Node.js on this PC is too old. Install the current version from https://nodejs.org, then run this again." }
+	if ($major -lt 22) { return "Node.js on this PC is too old. Install the current version from https://nodejs.org, then run this again." }
 
 	if ([PobCodexLink.Credentials]::Read($CredentialName)) {
 		Write-Host "This PC is already linked."
@@ -72,7 +72,7 @@ function Install-Link {
 	Write-Host ""
 	Write-Host "Checking with Cloudflare..."
 	switch (Test-Link $hostName $id $secret) {
-		400 { }
+		426 { }
 		401 { return "Cloudflare did not accept that Client ID and Client Secret. Check both and run this again." }
 		403 { return "That token is not for a PC. Use the one made for this PC, not the one Codex uses." }
 		0 { return "Could not reach the bridge. Check the address and your internet connection, then run this again." }

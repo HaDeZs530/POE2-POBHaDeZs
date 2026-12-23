@@ -5,10 +5,14 @@ A Cloudflare Worker behind Cloudflare Access. It passes a few read-only numbers 
 | Request | Who | Answer |
 | --- | --- | --- |
 | `GET /v1/health?nonce=<48 lowercase hex characters>` | Codex or a PC | `{"version":1,"nonce":"<same nonce>"}` |
-| `GET /v1/devices?nonce=<48 lowercase hex characters>` | Codex | Version, nonce and `devices`: each PC heard from in the last 60 seconds |
-| `POST /v1/observations` | A PC | Stores that PC's latest numbers. 409 for a replayed or out-of-order message |
+| `GET /v1/devices?nonce=<48 lowercase hex characters>` | Codex | Version, nonce and `devices`: each PC that answered. `[]` when none did |
+| `GET /v1/connect` (WebSocket) | A PC | An open connection that waits for questions |
 
-The PC side is in [tools/pob-companion](../tools/pob-companion/README.md). The Worker names the PC from its token, never from the message. Only the latest message from each PC is kept; one older than 60 seconds is never returned, but stays in the database until the next replaces it.
+The PC side is in [tools/pob-companion](../tools/pob-companion/README.md). Each PC opens one outgoing connection. When Codex asks for `/v1/devices`, a Durable Object (`src/hub.js`) sends every connected PC a question with a new random ID and waits up to 9 seconds. An answer counts once, before that deadline, on the connection it was asked on.
+
+- Build data is never stored or logged. It passes through memory only while Codex waits.
+- The PC's name comes from its token, never from its message.
+- A connection lasts an hour at most, or until the Access session ends if that is sooner. Then the PC signs in again.
 
 Clients send the `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers. Access checks them at the edge and passes the Worker a signed token. The Worker verifies that token itself and only accepts one issued for this application to a service token it knows.
 
@@ -35,10 +39,6 @@ A Client Secret never belongs on the Worker or in this repository. Only the clie
 
 Create the Access application before attaching the custom domain. Keep `workers_dev` and `preview_urls` off.
 
-## Database
-
-A D1 database called `codex-bridge`, bound as `DB`. Its ID in `wrangler.jsonc` is not a secret. Create the tables with `npx wrangler d1 migrations apply codex-bridge --remote`.
-
 ## Check
 
 ```
@@ -49,8 +49,11 @@ BRIDGE_HOST=<custom domain> npm run smoke
 
 The smoke test also runs its authenticated checks when `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET` are set in the environment. It never prints them.
 
-## Roll back
+## Turn off
 
-- Stop access at once: delete the service token in Zero Trust. Each PC and Codex has its own, so one can be cut off alone.
-- Return to an earlier version: `npx wrangler rollback <version id>`.
-- Remove everything: detach the custom domain, delete the Worker, the D1 database, then the Access application and service tokens.
+- One PC, at once: delete `DEVICE_HOME_CLIENT_ID` or `DEVICE_SECOND_CLIENT_ID`. Its open connection is never asked again. Deleting only its service token in Zero Trust stops new connections, but one already open can last up to an hour.
+- Both PCs: delete both settings. `/v1/health` keeps working and `/v1/devices` returns `[]`.
+- Codex: delete its service token in Zero Trust.
+- Everything: detach the custom domain, delete the Worker, then the Access application and service tokens.
+
+`wrangler rollback` cannot go back past the version that added the Durable Object. Use the steps above, or deploy a fix.

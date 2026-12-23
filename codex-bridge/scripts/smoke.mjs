@@ -38,9 +38,9 @@ if (id && secret) {
 	res = await get(`https://${host}/v1/devices?nonce=${nonce}`, auth);
 	const reply = res.status === 200 ? await res.json() : {};
 	report("devices can be read", reply.version === 1 && reply.nonce === nonce && Array.isArray(reply.devices), res.status);
-	console.log(`INFO  PCs reporting now: ${reply.devices?.map((d) => `${d.device} (${d.ageSeconds}s ago)`).join(", ") || "none"}`);
-	res = await fetch(`https://${host}/v1/observations`, { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: "{}", redirect: "manual" });
-	report("the reader cannot write", res.status === 403, res.status);
+	console.log(`INFO  PCs that answered: ${reply.devices?.map((d) => d.device).join(", ") || "none"}`);
+	res = await get(`https://${host}/v1/connect`, auth);
+	report("the reader cannot connect as a PC", res.status === 403, res.status);
 } else {
 	console.log("SKIP  authenticated checks  (credentials not set)");
 }
