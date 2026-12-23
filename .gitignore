@@ -10,6 +10,7 @@ inspect.lua
 
 # Application files
 Builds/
+src/ai-bridge/
 *.cfg
 Settings.xml
 

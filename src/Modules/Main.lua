@@ -300,6 +300,11 @@ the "Releases" section of the GitHub page.]])
 			end
 		end
 	end
+
+	if os.getenv("POB_AI_BRIDGE") == "1" then
+		self.aiBridge = LoadModule("Modules/AIBridge")
+		self.aiBridge:Init()
+	end
 end
 
 function main:DetectUnicodeSupport()
@@ -403,6 +408,10 @@ function main:OnFrame()
 	end
 
 	self:CallMode("OnFrame", self.inputEvents, self.viewPort)
+
+	if self.aiBridge then
+		self.aiBridge:OnFrame()
+	end
 
 	if launch.updateErrMsg then
 		t_insert(self.toastMessages, string.format("Update check failed!\n%s", launch.updateErrMsg))
