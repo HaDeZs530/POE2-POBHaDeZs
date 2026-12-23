@@ -65,6 +65,25 @@ const TOOLS = [
 ];
 const TOOL_BY_NAME = Object.fromEntries(TOOLS.map((tool) => [tool.name, tool]));
 
+// Puts the request in the queue, or returns false when another request is waiting there. A hard link fails if the
+// file exists, so two MCP servers (an AI app and the Codex link) can never overwrite each other's request.
+function claimQueue(tmpPath) {
+	try {
+		fs.linkSync(tmpPath, REQUEST_PATH);
+		return true;
+	} catch (err) {
+		if (fs.existsSync(REQUEST_PATH)) {
+			return false;
+		}
+		if (err.code === "EEXIST") {
+			return false; // picked up between the two checks; try again
+		}
+	}
+	// Drives without hard links: check, then rename
+	fs.renameSync(tmpPath, REQUEST_PATH);
+	return true;
+}
+
 async function callBridge(command, args) {
 	const tool = TOOL_BY_NAME[command];
 	if (!fs.existsSync(BRIDGE_DIR)) {
@@ -79,19 +98,20 @@ async function callBridge(command, args) {
 	if (tool.mutates && lastState && lastState.buildOpen) {
 		request.expect = { build: lastState.build, revision: lastState.revision };
 	}
-	// One request at a time: wait for PoB to pick up any request that is still in flight
 	const deadline = Date.now() + TIMEOUT_MS;
-	while (fs.existsSync(REQUEST_PATH) && Date.now() < deadline) {
-		await sleep(25);
-	}
 	const responsePath = path.join(BRIDGE_DIR, `response-${id}.json`);
 	const tmpPath = REQUEST_PATH + "." + id + ".tmp";
 	fs.writeFileSync(tmpPath, JSON.stringify(request));
 	try {
-		fs.renameSync(tmpPath, REQUEST_PATH);
-	} catch (err) {
+		// One request at a time: wait for PoB to pick up any request that is still in flight
+		while (!claimQueue(tmpPath)) {
+			if (Date.now() >= deadline) {
+				throw new Error("Path of Building has not picked up the previous request; is it still running with the AI bridge on?");
+			}
+			await sleep(25);
+		}
+	} finally {
 		fs.rmSync(tmpPath, { force: true });
-		throw new Error("Path of Building has not picked up the previous request; is it still running with the AI bridge on?");
 	}
 	while (Date.now() < deadline) {
 		if (fs.existsSync(responsePath)) {

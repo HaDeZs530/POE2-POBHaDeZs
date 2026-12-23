@@ -7,7 +7,10 @@
   "workers_dev": false,
   "preview_urls": false,
   // Request logs would record URLs and headers.
-  "observability": { "enabled": false }
-  // This repository is public, so the custom domain and the four settings
+  "observability": { "enabled": false },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "codex-bridge", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+  // This repository is public, so the custom domain and the settings
   // listed in README.md are set on the Worker, not here.
 }
